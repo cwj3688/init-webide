@@ -1,98 +1,104 @@
-FROM codercom/code-server:4.115.0
+# syntax=docker/dockerfile:1
+
+ARG CODE_SERVER_VERSION=4.151.0
+FROM codercom/code-server:${CODE_SERVER_VERSION}-trixie
 
 USER root
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# Install necessary packages (wget, unzip for Terraform, prerequisites for Docker CLI)
+ARG DEBIAN_FRONTEND=noninteractive
+ARG TARGETARCH
+ARG JAVA_VERSION=21
+ARG NODE_MAJOR=24
+ARG KUBECTL_VERSION=1.37.2
+
+# Install base packages and prerequisites
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    wget \
-    unzip \
+    bash-completion \
     ca-certificates \
     curl \
-    gnupg \
-    lsb-release \
     git \
-    bash-completion \
+    gnupg \
+    openssl \
+    unzip \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Terraform
-RUN wget -O - https://apt.releases.hashicorp.com/gpg | gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg && \
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" > /etc/apt/sources.list.d/hashicorp.list && \
-    apt-get update && \
-    apt-get install -y terraform && \
-    terraform --version && \
-    # Install Terraform autocomplete
-    terraform -install-autocomplete && \
-    # Clean up the apt cache to reduce image size
-    rm -rf /var/lib/apt/lists/*
+# Configure external APT repositories (HashiCorp, Docker, NodeSource) and install packages
+RUN set -euo pipefail; \
+    . /etc/os-release; \
+    ARCH="$(dpkg --print-architecture)"; \
+    install -m 0755 -d /etc/apt/keyrings; \
+    curl -fsSL https://apt.releases.hashicorp.com/gpg | gpg --dearmor --yes -o /etc/apt/keyrings/hashicorp.gpg; \
+    curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg; \
+    curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg; \
+    chmod a+r /etc/apt/keyrings/*.gpg; \
+    echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/hashicorp.gpg] https://apt.releases.hashicorp.com ${VERSION_CODENAME} main" > /etc/apt/sources.list.d/hashicorp.list; \
+    echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian ${VERSION_CODENAME} stable" > /etc/apt/sources.list.d/docker.list; \
+    echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" > /etc/apt/sources.list.d/nodesource.list; \
+    apt-get update && apt-get install -y --no-install-recommends \
+      terraform \
+      docker-ce-cli \
+      docker-buildx-plugin \
+      docker-compose-plugin \
+      "openjdk-${JAVA_VERSION}-jdk" \
+      nodejs \
+    && terraform --version \
+    && docker --version \
+    && docker compose version \
+    && java -version \
+    && node --version \
+    && npm --version \
+    && rm -rf /var/lib/apt/lists/*
 
-# Install Docker CLI (using official Docker DEBIAN repository)
-RUN mkdir -p /etc/apt/keyrings && \
-    curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg && \
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian \
-    $(lsb_release -cs) stable" | tee /etc/apt/sources.list.d/docker.list > /dev/null && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends docker-ce-cli && \
-    docker --version && \
-    rm -rf /var/lib/apt/lists/*
+# --- Helm 3 (with checksum verification enabled) ---
+RUN set -euo pipefail; \
+    curl -fsSL -o /tmp/get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3; \
+    chmod 0700 /tmp/get_helm.sh; \
+    /tmp/get_helm.sh; \
+    rm -f /tmp/get_helm.sh; \
+    helm version
 
-# --- Java (OpenJDK) ---
-ARG JAVA_VERSION=21
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends "openjdk-${JAVA_VERSION}-jdk" && \
-    java -version && \
-    rm -rf /var/lib/apt/lists/*
-
-# --- Node.js ---
-ARG NODE_MAJOR=22
-RUN curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg && \
-    echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_$NODE_MAJOR.x nodistro main" | tee /etc/apt/sources.list.d/nodesource.list && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends nodejs && \
-    npm install -g npm@latest && \
-    node --version && \
-    npm --version && \
-    rm -rf /var/lib/apt/lists/*
-
-# --- Helm ---
-RUN curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 && \
-    chmod +x get_helm.sh && \
-    VERIFY_CHECKSUM=false ./get_helm.sh && \
-    helm version && \
-    rm get_helm.sh
-
-# --- Kubectl ---
-ARG KUBECTL_VERSION="1.32.8"
-RUN curl -LO "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/amd64/kubectl" && \
-    chmod +x kubectl && \
-    mv kubectl /usr/local/bin/kubectl && \
+# --- Kubectl (multi-arch + SHA256 verification) ---
+RUN set -euo pipefail; \
+    ARCH="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    curl -fsSL -o /tmp/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl"; \
+    curl -fsSL -o /tmp/kubectl.sha256 "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl.sha256"; \
+    echo "$(cat /tmp/kubectl.sha256)  /tmp/kubectl" | sha256sum --check; \
+    install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl; \
+    rm -f /tmp/kubectl /tmp/kubectl.sha256; \
     kubectl version --client
 
 # --- SCP CLI ---
-RUN curl -fsSL -o /usr/local/bin/scp-cli https://docs.e.samsungsdscloud.com/tools/cli/linux/scp-cli && \
-    chmod +x /usr/local/bin/scp-cli && \
-    # Verify installation
+RUN set -euo pipefail; \
+    curl -fsSL -o /usr/local/bin/scp-cli https://docs.e.samsungsdscloud.com/tools/cli/linux/scp-cli; \
+    chmod 0755 /usr/local/bin/scp-cli; \
     scp-cli --help
 
-
-
-# Add bash completion and source completion scripts
-RUN echo 'source /usr/share/bash-completion/bash_completion' >> /etc/bash.bashrc && \
-    echo 'source <(kubectl completion bash)' >> /etc/bash.bashrc && \
-    echo 'source <(helm completion bash)' >> /etc/bash.bashrc && \
-    echo 'alias ll="ls -alF"' >> /etc/bash.bashrc && \
-    echo 'alias la="ls -A"' >> /etc/bash.bashrc && \
-    echo 'alias l="ls -CF"' >> /etc/bash.bashrc && \
-    echo 'alias cls="clear"' >> /etc/bash.bashrc && \
-    echo 'alias k="kubectl"' >> /etc/bash.bashrc && \
-    echo 'alias h="helm"' >> /etc/bash.bashrc && \
-    echo 'alias tf="terraform"' >> /etc/bash.bashrc && \
-    echo 'alias scp="scp-cli"' >> /etc/bash.bashrc && \
-    echo 'complete -o default -F __start_kubectl k' >> /etc/bash.bashrc
+# Pre-generate bash completions and configure aliases
+RUN set -euo pipefail; \
+    kubectl completion bash > /etc/bash_completion.d/kubectl; \
+    helm completion bash > /etc/bash_completion.d/helm; \
+    printf '%s\n' \
+      '' \
+      '# Web-IDE bash completions & aliases' \
+      'if [ -f /usr/share/bash-completion/bash_completion ]; then' \
+      '  source /usr/share/bash-completion/bash_completion' \
+      'fi' \
+      'alias ll="ls -alF"' \
+      'alias la="ls -A"' \
+      'alias l="ls -CF"' \
+      'alias cls="clear"' \
+      'alias k="kubectl"' \
+      'alias h="helm"' \
+      'alias tf="terraform"' \
+      'alias scp="scp-cli"' \
+      'complete -o default -F __start_kubectl k' \
+      'complete -C /usr/bin/terraform terraform tf' \
+      >> /etc/bash.bashrc
 
 # Install VS Code extensions for autocompletion
 USER coder
 
-# Install all VS Code extensions in a single layer
 RUN code-server --install-extension hashicorp.terraform && \
     code-server --install-extension ms-azuretools.vscode-docker && \
     code-server --install-extension vscjava.vscode-java-pack && \
